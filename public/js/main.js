@@ -16,6 +16,7 @@
   let replay = null;
   let orientationBase = 'w';
   let viewFlipped = false;
+  let moveCache = null; // { turn, map } 预取的合法走法
 
   // ---------- 棋盘视角 ----------
   function applyOrientation() {
@@ -84,6 +85,26 @@
     viewFlipped = false;
     applyOrientation();
     updateFlipBtn();
+    $('btn-leave').classList.remove('hidden');
+  }
+
+  // ---------- 退出房间 ----------
+  function leaveToLobby() {
+    me.inRoom = false;
+    me.seat = null;
+    me.roomId = null;
+    me.token = null;
+    state = null;
+    prevFen = null;
+    selected = null;
+    targets = new Map();
+    moveCache = null;
+    enquiring = null;
+    pendingPromo = null;
+    clearSession();
+    Board.clearSelection();
+    $('game').classList.add('hidden');
+    $('overlay').classList.remove('hidden');
   }
 
   function handleEntry(res) {
@@ -150,7 +171,8 @@
       prevFen = st.fen;
       selected = null;
       targets = new Map();
-      Board.renderFen(st.fen, st.turn, st.lastMove, st.inCheck && !st.over);
+      moveCache = null;
+      Board.applyFen(st.fen, st.turn, st.lastMove, st.inCheck && !st.over, true);
     }
 
     renderClock(st);
@@ -158,7 +180,61 @@
     renderStatus(st, wasOver);
     renderHistory(st);
     renderControls(st);
+    prefetchMoves();
   });
+
+  // 走子轻量事件：只更新棋盘/记谱/棋钟相关字段
+  socket.on('move', (mv) => {
+    if (replayMode || !state) return;
+    const wasOver = state.over;
+    state.fen = mv.fen;
+    state.turn = mv.turn;
+    state.inCheck = mv.inCheck;
+    state.lastMove = mv.lastMove;
+    state.clocks = mv.clocks;
+    state.drawOffer = mv.drawOffer;
+    if (mv.san) state.history = (state.history || []).concat(mv.san);
+    if (mv.over) {
+      state.over = true;
+      state.result = mv.result;
+      state.reason = mv.reason;
+      state.reasonText = mv.reasonText;
+      state.pgn = mv.pgn;
+    }
+    prevFen = mv.fen;
+    selected = null;
+    targets = new Map();
+    enquiring = null;
+    moveCache = null;
+    Board.clearSelection();
+    Board.applyFen(mv.fen, mv.turn, mv.lastMove, mv.inCheck, true);
+    renderClock(state);
+    renderStatus(state, wasOver);
+    renderHistory(state);
+    renderControls(state);
+    prefetchMoves();
+  });
+
+  // 棋钟轻量事件（每秒一次）
+  socket.on('clock', (clk) => {
+    if (replayMode || !state) return;
+    state.clocks = clk.clocks;
+    state.turn = clk.turn;
+    renderClock(state);
+  });
+
+  // 轮到我方走棋时预取全部合法走法，点击零延迟
+  function prefetchMoves() {
+    if (replayMode || !state || state.over || me.seat === 'spectator') return;
+    if (me.seat !== state.turn) return;
+    if (state.vsAI && me.seat === 'b') return;
+    const opp = me.seat === 'w' ? 'b' : 'w';
+    if (!state.players[opp].online) return;
+    moveCache = null;
+    socket.emit('getAllMoves', (map) => {
+      if (state && me.seat === state.turn) moveCache = { turn: state.turn, map: map || {} };
+    });
+  }
 
   function renderClock(st) {
     Clock.update($('clock-w'), st.clocks.w);
@@ -236,10 +312,13 @@
 
     $('btn-resign').disabled = !isPlayer || st.over || (st.vsAI && me.seat === 'b');
 
-    $('draw-box').classList.toggle('hidden', !(isPlayer && st.drawOffer && st.drawOffer !== me.seat));
     $('wait-draw').classList.toggle('hidden', !(isPlayer && st.drawOffer === me.seat));
 
     const overBox = $('over-box');
+    $('draw-modal').classList.toggle(
+      'hidden',
+      !(isPlayer && !st.over && st.drawOffer && st.drawOffer !== me.seat)
+    );
     if (st.over) {
       $('over-text').textContent = resultText(st, isPlayer);
       $('btn-rematch').style.display = isPlayer ? '' : 'none';
@@ -275,10 +354,28 @@
       attemptMove(selected, sq);
       return;
     }
-    selected = null;
+    selected = sq;
+    const cached = moveCache && moveCache.turn === state.turn && moveCache.map[sq];
+    if (cached && cached.length) {
+      setTargets(sq, cached);
+      return;
+    }
     enquiring = sq;
     socket.emit('getMoves', sq);
   });
+
+  function setTargets(square, moves) {
+    targets = new Map();
+    for (const m of moves) {
+      const flags = m.flags || '';
+      targets.set(m.to, {
+        capture: !!m.captured || flags.includes('e'),
+        promotion: !!m.promotion || flags.includes('p'),
+        flags,
+      });
+    }
+    Board.setState({ selected: square, targets });
+  }
 
   socket.on('moves', ({ square, moves }) => {
     if (enquiring !== square) return;
@@ -288,14 +385,7 @@
       Board.clearSelection();
       return;
     }
-    selected = square;
-    targets = new Map();
-    for (const m of moves) {
-      const cap = !!m.captured || m.flags.includes('e');
-      const promo = m.promotion || m.flags.includes('p');
-      targets.set(m.to, { capture: cap, promotion: !!promo });
-    }
-    Board.setState({ selected, targets });
+    setTargets(square, moves);
   });
 
   function attemptMove(from, to) {
@@ -309,11 +399,17 @@
   }
 
   function sendMove(from, to, promotion) {
+    const t = targets.get(to) || {};
+    // 乐观走子：本地立即动画，服务端确认后再校正
+    Board.applyLocalMove(from, to, t.flags, promotion);
     selected = null;
     targets = new Map();
     Board.clearSelection();
     socket.emit('move', { from, to, promotion }, (res) => {
-      if (res && !res.ok) toast(res.error || '非法走法');
+      if (res && !res.ok) {
+        Board.renderFen(state.fen, state.turn, state.lastMove, state.inCheck && !state.over);
+        toast(res.error || '非法走法');
+      }
     });
   }
 
@@ -382,6 +478,7 @@
     viewFlipped = false;
     applyOrientation();
     updateFlipBtn();
+    $('btn-leave').classList.add('hidden');
     renderReplay();
   }
 
@@ -457,6 +554,13 @@
   }
 
   // ---------- 按钮 ----------
+  $('btn-leave').addEventListener('click', () => {
+    if (window.confirm('确定退出当前房间吗？')) {
+      socket.emit('leaveRoom');
+      leaveToLobby();
+    }
+  });
+
   $('btn-flip').addEventListener('click', () => {
     viewFlipped = !viewFlipped;
     applyOrientation();

@@ -72,6 +72,7 @@
     <span id="replay-bar" class="room hidden">回放：<span id="replay-title" class="room-info"></span></span>
     <button id="btn-flip" class="btn small hidden">翻转棋盘</button>
     <button id="btn-exit-replay" class="btn small hidden">退出回放</button>
+    <button id="btn-leave" class="btn small danger hidden">退出房间</button>
     <span id="conn-status" class="conn ok">已连接</span>
   </header>
   <main>
@@ -106,11 +107,6 @@
         <button id="btn-draw" class="btn">求和</button>
         <button id="btn-resign" class="btn danger">认输</button>
       </div>
-      <div id="draw-box" class="popup hidden">
-        <span>对方提出求和</span>
-        <button id="btn-accept" class="btn ok">接受</button>
-        <button id="btn-decline" class="btn">拒绝</button>
-      </div>
       <div id="wait-draw" class="popup hidden">求和已发出，等待对方回复…</div>
       <div id="over-box" class="popup hidden">
         <span id="over-text"></span>
@@ -128,6 +124,17 @@
   <div class="overlay-card small">
     <h3>选择升变棋子</h3>
     <div class="promo-choices" id="promo-choices"></div>
+  </div>
+</div>
+
+<div id="draw-modal" class="overlay hidden">
+  <div class="overlay-card small">
+    <h3>对方提出求和</h3>
+    <p>是否接受和棋？</p>
+    <div class="draw-modal-btns">
+      <button id="btn-accept" class="btn ok">接受和棋</button>
+      <button id="btn-decline" class="btn">拒绝</button>
+    </div>
   </div>
 </div>
 

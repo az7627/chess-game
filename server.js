@@ -69,6 +69,21 @@ io.on('connection', (socket) => {
     socket.emit('moves', { square, moves: room.game.legalMoves(String(square)) });
   });
 
+  socket.on('getAllMoves', (ack) => {
+    const room = rooms.getRoom(socket.data?.roomId);
+    if (!room) {
+      if (ack) ack({});
+      return;
+    }
+    if (ack) ack(room.getAllMoves(socket));
+  });
+
+  socket.on('leaveRoom', () => {
+    const room = rooms.getRoom(socket.data?.roomId);
+    if (!room) return;
+    if (room.leaveRoom(socket)) rooms.rooms.delete(room.id);
+  });
+
   socket.on('move', (payload, ack) => {
     const room = rooms.getRoom(socket.data?.roomId);
     if (!room) {
