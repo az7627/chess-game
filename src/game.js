@@ -67,7 +67,7 @@ class Game {
     const cleanPromotion = ['q', 'r', 'b', 'n'].includes(promotion) ? promotion : undefined;
     try {
       const mv = this.chess.move({ from, to, promotion: cleanPromotion });
-      this.lastMove = { from: mv.from, to: mv.to, san: mv.san };
+      this.lastMove = { from: mv.from, to: mv.to, san: mv.san, flags: mv.flags };
       this.time[mv.color] += this.increment * 1000;
       this._checkEnd();
       return { ok: true, move: mv };

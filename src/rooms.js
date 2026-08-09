@@ -90,6 +90,49 @@ class Room {
     }
   }
 
+  broadcastEvent(event, payload) {
+    const ids = [];
+    if (this.seats.w.socketId) ids.push(this.seats.w.socketId);
+    if (this.seats.b.socketId) ids.push(this.seats.b.socketId);
+    for (const sid of this.spectators.keys()) ids.push(sid);
+    for (const sid of ids) {
+      const s = this.io.sockets.sockets.get(sid);
+      if (s) s.emit(event, payload);
+    }
+  }
+
+  // 每次走子只广播轻量事件（替代完整 state）
+  broadcastMove() {
+    this.lastActive = Date.now();
+    const g = this.game;
+    const payload = {
+      fen: g.fen,
+      turn: g.turn,
+      inCheck: g.inCheck,
+      lastMove: g.lastMove,
+      san: g.lastMove ? g.lastMove.san : null,
+      clocks: { w: g.time.w, b: g.time.b },
+      drawOffer: this.drawOffer,
+      over: g.over,
+    };
+    if (g.over) {
+      payload.result = g.result;
+      payload.reason = g.reason;
+      payload.reasonText = g.reason ? REASON_TEXT[g.reason] : null;
+      payload.pgn = g.getPgn(this.seats.w.name || '棋手', this.seats.b.name || '棋手');
+    }
+    this.broadcastEvent('move', payload);
+  }
+
+  // 棋钟每秒只广播时钟数据
+  broadcastClock() {
+    this.lastActive = Date.now();
+    this.broadcastEvent('clock', {
+      clocks: { w: this.game.time.w, b: this.game.time.b },
+      turn: this.game.turn,
+    });
+  }
+
   notice(socketId, text) {
     const s = this.io.sockets.sockets.get(socketId);
     if (s) s.emit('notice', text);
@@ -163,7 +206,8 @@ class Room {
     const secChanged =
       Math.floor(before.w / 1000) !== Math.floor(this.game.time.w / 1000) ||
       Math.floor(before.b / 1000) !== Math.floor(this.game.time.b / 1000);
-    if (timeout || secChanged) this.broadcastState();
+    if (timeout) this.broadcastState();
+    else if (secChanged) this.broadcastClock();
   }
 
   scheduleAiMove() {
@@ -175,13 +219,13 @@ class Room {
       if (!move) return;
       this.game.move(move.from, move.to, move.promotion);
       this._afterMove();
+      this.broadcastMove();
     }, 500);
   }
 
   _afterMove() {
     this.drawOffer = null;
     if (!this.game.over && this.vsAI && this.game.turn === 'b') this.scheduleAiMove();
-    this.broadcastState();
   }
 
   makeMove(socket, { from, to, promotion }) {
@@ -194,6 +238,7 @@ class Room {
     const res = this.game.move(from, to, promotion);
     if (!res.ok) return false;
     this._afterMove();
+    this.broadcastMove();
     return true;
   }
 
@@ -249,6 +294,54 @@ class Room {
     this.rematch = { w: false, b: false };
     this.paused = false;
     this._afterMove();
+    this.broadcastState();
+  }
+
+  // 轮到我方走棋时预取全部合法走法（本地即时高亮，免单格往返）
+  getAllMoves(socket) {
+    const seat = this.seatOf(socket.id);
+    if (!seat || this.game.over || this.paused || this.game.turn !== seat) return {};
+    const map = {};
+    for (let r = 1; r <= 8; r++) {
+      for (let f = 0; f < 8; f++) {
+        const sq = 'abcdefgh'[f] + r;
+        const ms = this.game.legalMoves(sq);
+        if (ms.length) map[sq] = ms;
+      }
+    }
+    return map;
+  }
+
+  // 主动退出房间：释放座位（新玩家可补位），返回 true 表示房间已无人可删
+  leaveRoom(socket) {
+    const seat = this.seatOf(socket.id);
+    if (seat) {
+      const s = this.seats[seat];
+      s.socketId = null;
+      s.online = false;
+      s.name = '';
+      s.token = null;
+      if (!this.game.over) {
+        if (this.vsAI) {
+          this.paused = seat === 'w';
+          if (this.aiTimer) {
+            clearTimeout(this.aiTimer);
+            this.aiTimer = null;
+          }
+        } else {
+          this.paused = true;
+        }
+      }
+    } else {
+      this.spectators.delete(socket.id);
+    }
+    socket.data = socket.data || {};
+    socket.data.roomId = undefined;
+    this.drawOffer = null;
+    this.rematch = { w: false, b: false };
+    this.broadcastState();
+    const hasHuman = this.vsAI ? this.seats.w.online : this.seats.w.online || this.seats.b.online;
+    return !hasHuman && this.spectators.size === 0;
   }
 }
 
