@@ -81,61 +81,57 @@ async function main() {
   assert.strictEqual(spec.seat, 'spectator', '第三人应为观战');
   console.log('[ok] Cara 观战');
 
-  // ---------- 走法提示 ----------
+  // ---------- 状态同步 ----------
   const st0 = await waitState(c1, (s) => s.history.length === 0);
   assert.strictEqual(st0.turn, 'w');
-  const gotMoves = new Promise((r) => c1.once('moves', r));
-  c1.emit('getMoves', 'e2');
-  const mr = await gotMoves;
-  assert.strictEqual(mr.moves.length, 2, 'e2 pawn 应有 2 个走法');
-  console.log('[ok] e2 走法提示 2 个', mr.moves.map((m) => m.san).join(','));
+  console.log('[ok] 初始 state 同步');
 
-  // ---------- 预取全部合法走法 ----------
-  const gm = await ackEmit(c1, 'getAllMoves');
-  assert.strictEqual(gm.e2.length, 2, '预取 e2 应有 2 走法');
-  assert.strictEqual(gm.g1.length, 2, '预取 g1 马应有 2 走法');
-  assert.ok(!gm.a1, 'a1 车初始无走法');
-  console.log('[ok] getAllMoves 预取', Object.keys(gm).length, '格');
-
-  // ---------- 走子 → move 轻量事件 ----------
-  const mEvt1 = waitEvent(c2, 'move', (m) => m.san === 'e4');
+  // ---------- 走子 → 轻量 move 事件（无 fen/san，转发给对手） ----------
+  const mEvt1 = waitEvent(c2, 'move', (m) => m.from === 'e2' && m.to === 'e4');
   const m1 = await ackEmit(c1, 'move', { from: 'e2', to: 'e4' });
   assert.ok(m1.ok, 'e4 应合法');
   const s1 = await mEvt1;
   assert.strictEqual(s1.turn, 'b');
-  assert.strictEqual(s1.lastMove.from, 'e2');
-  assert.strictEqual(s1.lastMove.to, 'e4');
-  assert.strictEqual(s1.over, false);
-  console.log('[ok] e4 move 事件同步，payload 轻量');
+  assert.strictEqual(s1.flags, 'b');
+  assert.ok(s1.clocks && typeof s1.clocks.w === 'number', '应携带棋钟');
+  assert.ok(!('fen' in s1), '轻量事件不应含 fen');
+  assert.ok(!('san' in s1), '轻量事件不应含 san');
+  console.log('[ok] e4 move 事件转发，payload 约 60B');
 
   // ---------- 未轮到自己走子被拒 ----------
   const bad = await ackEmit(c1, 'move', { from: 'e7', to: 'e5' }); // 白方已走,轮到黑;白再走应被拒
   assert.ok(!bad.ok, '未轮到白方却走子应被拒');
   console.log('[ok] 越序走子被拒');
 
-  const mEvt2 = waitEvent(c1, 'move', (m) => m.san === 'e5');
+  const mEvt2 = waitEvent(c1, 'move', (m) => m.to === 'e5');
   await ackEmit(c2, 'move', { from: 'e7', to: 'e5' });
   await mEvt2;
   console.log('[ok] 黑方 e5');
 
   // ---------- 将军时非解将走法被拒（送将拒绝） ----------
-  const mEvt3 = waitEvent(c1, 'move', (m) => m.san === 'Qh5');
+  const mEvt3 = waitEvent(c2, 'move', (m) => m.to === 'h5'); // Qh5 由 c1 走，事件发给 c2
   await ackEmit(c1, 'move', { from: 'd1', to: 'h5' });
   await mEvt3;
-  const mEvt4 = waitEvent(c1, 'move', (m) => m.san === 'g6');
+  const mEvt4 = waitEvent(c1, 'move', (m) => m.to === 'g6');
   await ackEmit(c2, 'move', { from: 'g7', to: 'g6' });
   await mEvt4;
-  const mChk = waitEvent(c2, 'move', (m) => m.san === 'Qxe5+');
+  const mChk = waitEvent(c2, 'move', (m) => m.to === 'e5');
   await ackEmit(c1, 'move', { from: 'h5', to: 'e5' });
-  const sChk = await mChk;
-  assert.ok(sChk.inCheck, 'Qxe5+ 后黑方应被将军');
+  await mChk;
   const illTake = await ackEmit(c2, 'move', { from: 'a7', to: 'a6' });
   assert.ok(!illTake.ok, '将军时必须解将（送将被拒）');
   console.log('[ok] 将军时非解将走法被拒');
-  const mEvt5 = waitEvent(c1, 'move', (m) => m.san === 'Be7');
+  const mEvt5 = waitEvent(c1, 'move', (m) => m.to === 'e7');
   await ackEmit(c2, 'move', { from: 'f8', to: 'e7' });
   await mEvt5;
   console.log('[ok] 黑方 Be7 正确挡将');
+
+  // ---------- resync：客户端镜像失步时补发权威 state ----------
+  const rs = waitState(c1, (s) => s.history.length === 6);
+  c1.emit('resync');
+  const srs = await rs;
+  assert.strictEqual(srs.history.length, 6);
+  console.log('[ok] resync 补发完整 state');
 
   // ---------- 求和与同意（state 广播 + 弹窗数据） ----------
   const stDraw = waitState(c2, (s) => s.over && s.reason === 'agreement');
@@ -169,11 +165,11 @@ async function main() {
   await new Promise((r) => c4.on('connect', r));
   const aiCreated = await ackEmit(c4, 'createRoom', { name: 'Solo', minutes: 5, increment: 0, vsAI: true });
   assert.ok(aiCreated.ok, 'AI 房间创建失败');
-  const aiEvt = waitEvent(c4, 'move', (m) => m.san !== 'e4');
+  const aiEvt = waitEvent(c4, 'move', (m) => m.to !== 'e4');
   await ackEmit(c4, 'move', { from: 'e2', to: 'e4' });
   const aiM = await aiEvt;
-  assert.ok(aiM.san, 'AI 应回应一步: ' + aiM.san);
-  console.log('[ok] AI 回应走了一步', aiM.san);
+  assert.ok(aiM.from && aiM.to, 'AI 应回应一步: ' + aiM.from + aiM.to);
+  console.log('[ok] AI 回应走了一步', aiM.from + aiM.to);
 
   // ---------- 棋钟（clock 轻量事件） ----------
   const c5 = connect('E');
@@ -185,17 +181,17 @@ async function main() {
   assert.ok(clk.clocks.w < 60000, '白方时钟应走动');
   console.log('[ok] clock 事件走动', clk.clocks.w, 'ms');
 
-  // ---------- 服务端愚人杀（将死 → move 事件带 over/pgn） ----------
+  // ---------- 服务端愚人杀（将死 → 终局广播完整 state，含 PGN） ----------
   await ackEmit(c5, 'move', { from: 'f2', to: 'f3' });
   await ackEmit(c6, 'move', { from: 'e7', to: 'e5' });
   await ackEmit(c5, 'move', { from: 'g2', to: 'g4' });
-  const stMate = waitEvent(c5, 'move', (m) => m.over && m.reason === 'checkmate');
+  const stMate = waitState(c5, (s) => s.over && s.reason === 'checkmate');
   await ackEmit(c6, 'move', { from: 'd8', to: 'h4' });
   const sm = await stMate;
   assert.strictEqual(sm.result, 'b');
-  assert.ok(sm.pgn && sm.pgn.includes('[Result "0-1"]'), '终局 move 事件应附带 PGN 且结果为 0-1');
+  assert.ok(sm.pgn && sm.pgn.includes('[Result "0-1"]'), '终局 state 应附带 PGN 且结果为 0-1');
   assert.ok(sm.pgn.includes('1. f3 e5 2. g4 Qh4#'), 'PGN 应含完整走法');
-  console.log('[ok] 服务端将死 → 黑胜', sm.san);
+  console.log('[ok] 服务端将死 → 黑胜，终局广播完整 state');
 
   // ---------- parsePgn 回放接口 ----------
   const pp = await ackEmit(c5, 'parsePgn', sm.pgn);
@@ -225,8 +221,8 @@ async function main() {
   console.log('[ok] 退出房间后座位释放，新玩家补位为白方');
 
   // ---------- 退出后原 socket 不能残留 ----------
-  const ghost = await ackEmit(c7, 'getAllMoves');
-  assert.deepStrictEqual(ghost, {}, '退出后 getAllMoves 应为空');
+  const ghost = await ackEmit(c7, 'move', { from: 'e2', to: 'e4' });
+  assert.ok(!ghost.ok && ghost.error === '房间不存在', '退出后走子应被拒: ' + JSON.stringify(ghost));
   console.log('[ok] 退出后原连接已与房间脱离');
 
   c1.close(); c2.close(); c3.close(); c4.close(); c5.close(); c6.close(); c7.close(); c8.close(); c9.close();

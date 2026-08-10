@@ -32,6 +32,11 @@ const rooms = new Rooms(io);
 
 app.use(express.static(path.join(__dirname, 'public')));
 
+// 供客户端本地棋引擎使用（chess.js ESM 浏览器版）
+app.get('/js/vendor/chess.js', (req, res) => {
+  res.type('application/javascript').sendFile(path.join(__dirname, 'node_modules', 'chess.js', 'dist', 'esm', 'chess.js'));
+});
+
 app.use((req, res, next) => {
   res.setHeader('Clear-Site-Data', '"cache"');
   next();
@@ -58,26 +63,6 @@ io.on('connection', (socket) => {
     if (res.ok) rooms.getRoom(res.roomId).broadcastState();
   });
 
-  socket.on('getMoves', (square) => {
-    const room = rooms.getRoom(socket.data?.roomId);
-    if (!room) return;
-    const seat = room.seatOf(socket.id);
-    if (!seat || room.game.over || seat !== room.game.turn) {
-      socket.emit('moves', { square, moves: [] });
-      return;
-    }
-    socket.emit('moves', { square, moves: room.game.legalMoves(String(square)) });
-  });
-
-  socket.on('getAllMoves', (ack) => {
-    const room = rooms.getRoom(socket.data?.roomId);
-    if (!room) {
-      if (ack) ack({});
-      return;
-    }
-    if (ack) ack(room.getAllMoves(socket));
-  });
-
   socket.on('leaveRoom', () => {
     const room = rooms.getRoom(socket.data?.roomId);
     if (!room) return;
@@ -90,8 +75,18 @@ io.on('connection', (socket) => {
       if (ack) ack({ ok: false, error: '房间不存在' });
       return;
     }
-    const ok = room.makeMove(socket, payload || {});
-    if (ack) ack(ok ? { ok: true } : { ok: false, error: '非法走法' });
+    const res = room.makeMove(socket, payload || {});
+    if (!res.ok) {
+      if (ack) ack({ ok: false, error: res.error || '非法走法' });
+      return;
+    }
+    if (ack) ack({ ok: true });
+    room.broadcastAfterMove(socket);
+  });
+
+  socket.on('resync', () => {
+    const room = rooms.getRoom(socket.data?.roomId);
+    if (room) room.sendStateTo(socket);
   });
 
   socket.on('resign', () => {

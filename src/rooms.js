@@ -102,29 +102,6 @@ class Room {
   }
 
   // 每次走子只广播轻量事件（替代完整 state）
-  broadcastMove() {
-    this.lastActive = Date.now();
-    const g = this.game;
-    const payload = {
-      fen: g.fen,
-      turn: g.turn,
-      inCheck: g.inCheck,
-      lastMove: g.lastMove,
-      san: g.lastMove ? g.lastMove.san : null,
-      clocks: { w: g.time.w, b: g.time.b },
-      drawOffer: this.drawOffer,
-      over: g.over,
-    };
-    if (g.over) {
-      payload.result = g.result;
-      payload.reason = g.reason;
-      payload.reasonText = g.reason ? REASON_TEXT[g.reason] : null;
-      payload.pgn = g.getPgn(this.seats.w.name || '棋手', this.seats.b.name || '棋手');
-    }
-    this.broadcastEvent('move', payload);
-  }
-
-  // 棋钟每秒只广播时钟数据
   broadcastClock() {
     this.lastActive = Date.now();
     this.broadcastEvent('clock', {
@@ -219,7 +196,7 @@ class Room {
       if (!move) return;
       this.game.move(move.from, move.to, move.promotion);
       this._afterMove();
-      this.broadcastMove();
+      this.broadcastAfterMove(null);
     }, 500);
   }
 
@@ -228,18 +205,56 @@ class Room {
     if (!this.game.over && this.vsAI && this.game.turn === 'b') this.scheduleAiMove();
   }
 
+  // 校验+落子（防作弊：chess.js 权威校验），不广播；由 server 先 ACK 再调用 broadcastAfterMove
   makeMove(socket, { from, to, promotion }) {
     const seat = this.seatOf(socket.id);
-    if (!seat || (this.vsAI && seat === 'b')) return false;
-    if (this.game.over || this.paused) return false;
-    if (!this.seats.w.online || !this.seats.b.online) return false; // 等对手时禁止走子
-    if (seat !== this.game.turn) return false;
-    if (!/^[a-h][1-8]$/.test(from) || !/^[a-h][1-8]$/.test(to)) return false;
+    if (!seat || (this.vsAI && seat === 'b')) return { ok: false, error: '无权走子' };
+    if (this.game.over || this.paused) return { ok: false, error: '棋局已结束' };
+    if (!this.seats.w.online || !this.seats.b.online) return { ok: false, error: '对手未就绪' };
+    if (seat !== this.game.turn) return { ok: false, error: '未轮到你走棋' };
+    if (!/^[a-h][1-8]$/.test(from) || !/^[a-h][1-8]$/.test(to)) return { ok: false, error: '非法走法' };
     const res = this.game.move(from, to, promotion);
-    if (!res.ok) return false;
+    if (!res.ok) return { ok: false, error: '非法走法' };
     this._afterMove();
-    this.broadcastMove();
-    return true;
+    return { ok: true };
+  }
+
+  // 走子后的广播：终局 → 完整 state（含 PGN/结果）；普通走子 → 轻量 move 事件（跳过走子方本人）
+  broadcastAfterMove(moverSocket) {
+    const g = this.game;
+    if (g.over) {
+      this.broadcastState();
+      return;
+    }
+    const lm = g.lastMove;
+    const payload = {
+      from: lm.from,
+      to: lm.to,
+      promotion: lm.promotion || undefined,
+      flags: lm.flags,
+      turn: g.turn,
+      clocks: { w: g.time.w, b: g.time.b },
+    };
+    const ids = [];
+    if (this.seats.w.socketId) ids.push(this.seats.w.socketId);
+    if (this.seats.b.socketId) ids.push(this.seats.b.socketId);
+    for (const sid of this.spectators.keys()) ids.push(sid);
+    for (const sid of ids) {
+      if (moverSocket && sid === moverSocket.id) continue;
+      const s = this.io.sockets.sockets.get(sid);
+      if (s) s.emit('move', payload);
+    }
+  }
+
+  // 客户端镜像失步时单独补发权威状态
+  sendStateTo(socket) {
+    const seat = this.seatOf(socket.id);
+    const youAre = seat || (this.spectators.has(socket.id) ? 'spectator' : null);
+    socket.emit('state', {
+      ...this.getState(),
+      youAre,
+      yourToken: seat ? this.seats[seat]?.token : null,
+    });
   }
 
   resign(socket) {
@@ -295,21 +310,6 @@ class Room {
     this.paused = false;
     this._afterMove();
     this.broadcastState();
-  }
-
-  // 轮到我方走棋时预取全部合法走法（本地即时高亮，免单格往返）
-  getAllMoves(socket) {
-    const seat = this.seatOf(socket.id);
-    if (!seat || this.game.over || this.paused || this.game.turn !== seat) return {};
-    const map = {};
-    for (let r = 1; r <= 8; r++) {
-      for (let f = 0; f < 8; f++) {
-        const sq = 'abcdefgh'[f] + r;
-        const ms = this.game.legalMoves(sq);
-        if (ms.length) map[sq] = ms;
-      }
-    }
-    return map;
   }
 
   // 主动退出房间：释放座位（新玩家可补位），返回 true 表示房间已无人可删
