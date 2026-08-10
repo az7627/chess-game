@@ -352,6 +352,7 @@ import { Chess } from './vendor/chess.js';
       Board.clearSelection();
       return;
     }
+    selected = sq;
     setTargets(sq, moves);
   });
 
