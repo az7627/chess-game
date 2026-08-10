@@ -9,8 +9,6 @@ import { Chess } from './vendor/chess.js';
   const me = { roomId: null, seat: null, token: null, inRoom: false };
   let state = null;
   let prevFen = null;
-  let selected = null;
-  let targets = new Map();
   let pendingPromo = null;
   let mode = 'create';
   let replayMode = false;
@@ -72,8 +70,6 @@ import { Chess } from './vendor/chess.js';
     me.seat = seat;
     me.inRoom = true;
     prevFen = null;
-    selected = null;
-    targets = new Map();
     Board.clearSelection();
     $('room-code').textContent = roomId;
     $('room-info').textContent = seat === 'w' ? '（白方）' : seat === 'b' ? '（黑方）' : '（观战）';
@@ -97,8 +93,6 @@ import { Chess } from './vendor/chess.js';
     me.token = null;
     state = null;
     prevFen = null;
-    selected = null;
-    targets = new Map();
     pendingPromo = null;
     mirror = null;
     clearSession();
@@ -169,8 +163,7 @@ import { Chess } from './vendor/chess.js';
 
     if (st.fen !== prevFen) {
       prevFen = st.fen;
-      selected = null;
-      targets = new Map();
+      Board.clearSelection();
       Board.applyFen(st.fen, st.turn, st.lastMove, st.inCheck && !st.over, true);
     }
     try {
@@ -204,8 +197,6 @@ import { Chess } from './vendor/chess.js';
     state.clocks = mv.clocks;
     state.history = (state.history || []).concat(local.san);
     prevFen = state.fen;
-    selected = null;
-    targets = new Map();
     Board.clearSelection();
     Board.applyFen(state.fen, state.turn, state.lastMove, state.inCheck, true);
     renderClock(state);
@@ -320,57 +311,60 @@ import { Chess } from './vendor/chess.js';
   // ---------- 走子交互 ----------
   Board.build();
   Board.onClick((sq) => {
-    if (replayMode || !state || !mirror || state.over || !me.seat || me.seat === 'spectator') return;
-    if (state.vsAI && me.seat === 'b') return;
-    if (me.seat !== state.turn) {
-      toast('还没轮到你走棋');
-      return;
-    }
-    const opp = me.seat === 'w' ? 'b' : 'w';
-    if (!state.players[opp].online) {
-      toast('对方已断线，正在等待重连');
-      return;
-    }
-    if (selected === sq) {
-      selected = null;
-      Board.clearSelection();
-      return;
-    }
-    if (selected && targets.has(sq)) {
-      attemptMove(selected, sq);
-      return;
-    }
-    // 本地引擎即时计算走法提示，零网络往返
-    let moves = [];
     try {
-      moves = mirror.moves({ square: sq, verbose: true });
+      if (replayMode || !state || !mirror || state.over || !me.seat || me.seat === 'spectator') return;
+      if (state.vsAI && me.seat === 'b') return;
+      if (me.seat !== state.turn) {
+        toast('还没轮到你走棋');
+        return;
+      }
+      const opp = me.seat === 'w' ? 'b' : 'w';
+      if (!state.players[opp].online) {
+        toast('对方已断线，正在等待重连');
+        return;
+      }
+      if (Board.selected === sq) {
+        Board.clearSelection();
+        return;
+      }
+      if (Board.selected && Board.targets.has(sq)) {
+        attemptMove(Board.selected, sq);
+        return;
+      }
+      // 本地引擎即时计算走法提示，零网络往返
+      let moves = [];
+      try {
+        moves = mirror.moves({ square: sq, verbose: true });
+      } catch (e) {
+        moves = [];
+      }
+      if (!moves.length) {
+        Board.clearSelection();
+        return;
+      }
+      setTargets(sq, moves);
+      console.log('[chess] 选中', sq, '→', moves.map((m) => m.to).join(','));
     } catch (e) {
-      moves = [];
+      console.error('[chess] 点击处理异常:', e);
+      toast('操作异常，请刷新重试');
     }
-    if (!moves.length) {
-      selected = null;
-      Board.clearSelection();
-      return;
-    }
-    selected = sq;
-    setTargets(sq, moves);
   });
 
   function setTargets(square, moves) {
-    targets = new Map();
+    const map = new Map();
     for (const m of moves) {
       const flags = m.flags || '';
-      targets.set(m.to, {
+      map.set(m.to, {
         capture: !!m.captured || flags.includes('e'),
         promotion: !!m.promotion || flags.includes('p'),
         flags,
       });
     }
-    Board.setState({ selected: square, targets });
+    Board.setState({ selected: square, targets: map });
   }
 
   function attemptMove(from, to) {
-    const t = targets.get(to);
+    const t = Board.targets.get(to);
     if (t && t.promotion) {
       pendingPromo = { from, to };
       showPromotion();
@@ -380,35 +374,47 @@ import { Chess } from './vendor/chess.js';
   }
 
   function sendMove(from, to, promotion) {
-    const t = targets.get(to) || {};
     const goodFen = prevFen;
     const goodLastMove = state.lastMove;
     let mv;
     try {
       mv = mirror.move({ from, to, promotion });
     } catch (e) {
+      console.error('[chess] 本地落子异常:', e);
       toast('非法走法');
       return;
     }
     const localFen = mirror.fen();
-    // 本地立即动画 + 本地状态推进，不等服务器
-    Board.applyLocalMove(from, to, mv.flags, promotion);
+    if (!Board.applyLocalMove(from, to, mv.flags, promotion)) {
+      // 本地棋盘不同步：放弃乐观走子，请求权威状态
+      console.error('[chess] 本地棋盘不同步: 缺少棋子', from);
+      try {
+        mirror.undo();
+      } catch (e) { /* ignore */ }
+      socket.emit('resync');
+      toast('棋盘同步异常，已重新同步');
+      return;
+    }
+    console.log('[chess] 走子', from + to, mv.san, '→ 已本地落子');
     state.fen = localFen;
     state.turn = mirror.turn();
     state.inCheck = mirror.isCheck();
     state.lastMove = { from, to, san: mv.san, flags: mv.flags };
     state.history = (state.history || []).concat(mv.san);
     prevFen = localFen;
-    selected = null;
-    targets = new Map();
     Board.clearSelection();
-    renderClock(state);
-    renderStatus(state, false);
-    renderHistory(state);
-    renderControls(state);
+    try {
+      renderClock(state);
+      renderStatus(state, false);
+      renderHistory(state);
+      renderControls(state);
+    } catch (e) {
+      console.error('[chess] 本地渲染异常:', e);
+    }
     socket.emit('move', { from, to, promotion }, (res) => {
       if (res && !res.ok) {
         // 服务端校验失败：回滚本地镜像与棋盘
+        console.log('[chess] 服务端拒绝走子:', res.error);
         try {
           mirror.undo();
         } catch (e) { /* ignore */ }
@@ -419,9 +425,11 @@ import { Chess } from './vendor/chess.js';
         state.history = (state.history || []).slice(0, -1);
         prevFen = goodFen;
         Board.renderFen(goodFen, state.turn, goodLastMove, state.inCheck && !state.over);
-        renderClock(state);
-        renderStatus(state, false);
-        renderHistory(state);
+        try {
+          renderClock(state);
+          renderStatus(state, false);
+          renderHistory(state);
+        } catch (e) { /* ignore */ }
         toast(res.error || '非法走法');
       }
     });
