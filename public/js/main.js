@@ -1,3 +1,5 @@
+import { Chess } from './vendor/chess.js';
+
 (function () {
   'use strict';
 
@@ -9,14 +11,13 @@
   let prevFen = null;
   let selected = null;
   let targets = new Map();
-  let enquiring = null;
   let pendingPromo = null;
   let mode = 'create';
   let replayMode = false;
   let replay = null;
   let orientationBase = 'w';
   let viewFlipped = false;
-  let moveCache = null; // { turn, map } 预取的合法走法
+  let mirror = null; // 本地 chess.js 镜像：走法提示/落子/棋谱全部本地计算
 
   // ---------- 棋盘视角 ----------
   function applyOrientation() {
@@ -98,9 +99,8 @@
     prevFen = null;
     selected = null;
     targets = new Map();
-    moveCache = null;
-    enquiring = null;
     pendingPromo = null;
+    mirror = null;
     clearSession();
     Board.clearSelection();
     $('game').classList.add('hidden');
@@ -171,8 +171,12 @@
       prevFen = st.fen;
       selected = null;
       targets = new Map();
-      moveCache = null;
       Board.applyFen(st.fen, st.turn, st.lastMove, st.inCheck && !st.over, true);
+    }
+    try {
+      mirror = new Chess(st.fen);
+    } catch (e) {
+      mirror = null;
     }
 
     renderClock(st);
@@ -180,39 +184,34 @@
     renderStatus(st, wasOver);
     renderHistory(st);
     renderControls(st);
-    prefetchMoves();
   });
 
-  // 走子轻量事件：只更新棋盘/记谱/棋钟相关字段
+  // 对方走子轻量事件：本地镜像应用 + 本地计算动画/棋面
   socket.on('move', (mv) => {
-    if (replayMode || !state) return;
+    if (replayMode || !state || !mirror) return;
     const wasOver = state.over;
-    state.fen = mv.fen;
-    state.turn = mv.turn;
-    state.inCheck = mv.inCheck;
-    state.lastMove = mv.lastMove;
-    state.clocks = mv.clocks;
-    state.drawOffer = mv.drawOffer;
-    if (mv.san) state.history = (state.history || []).concat(mv.san);
-    if (mv.over) {
-      state.over = true;
-      state.result = mv.result;
-      state.reason = mv.reason;
-      state.reasonText = mv.reasonText;
-      state.pgn = mv.pgn;
+    let local;
+    try {
+      local = mirror.move({ from: mv.from, to: mv.to, promotion: mv.promotion || undefined });
+    } catch (e) {
+      socket.emit('resync'); // 镜像失步，请求权威状态
+      return;
     }
-    prevFen = mv.fen;
+    state.fen = mirror.fen();
+    state.turn = mirror.turn();
+    state.inCheck = mirror.isCheck();
+    state.lastMove = { from: mv.from, to: mv.to, san: local.san, flags: mv.flags || '' };
+    state.clocks = mv.clocks;
+    state.history = (state.history || []).concat(local.san);
+    prevFen = state.fen;
     selected = null;
     targets = new Map();
-    enquiring = null;
-    moveCache = null;
     Board.clearSelection();
-    Board.applyFen(mv.fen, mv.turn, mv.lastMove, mv.inCheck, true);
+    Board.applyFen(state.fen, state.turn, state.lastMove, state.inCheck, true);
     renderClock(state);
     renderStatus(state, wasOver);
     renderHistory(state);
     renderControls(state);
-    prefetchMoves();
   });
 
   // 棋钟轻量事件（每秒一次）
@@ -222,19 +221,6 @@
     state.turn = clk.turn;
     renderClock(state);
   });
-
-  // 轮到我方走棋时预取全部合法走法，点击零延迟
-  function prefetchMoves() {
-    if (replayMode || !state || state.over || me.seat === 'spectator') return;
-    if (me.seat !== state.turn) return;
-    if (state.vsAI && me.seat === 'b') return;
-    const opp = me.seat === 'w' ? 'b' : 'w';
-    if (!state.players[opp].online) return;
-    moveCache = null;
-    socket.emit('getAllMoves', (map) => {
-      if (state && me.seat === state.turn) moveCache = { turn: state.turn, map: map || {} };
-    });
-  }
 
   function renderClock(st) {
     Clock.update($('clock-w'), st.clocks.w);
@@ -334,7 +320,7 @@
   // ---------- 走子交互 ----------
   Board.build();
   Board.onClick((sq) => {
-    if (replayMode || !state || state.over || !me.seat || me.seat === 'spectator') return;
+    if (replayMode || !state || !mirror || state.over || !me.seat || me.seat === 'spectator') return;
     if (state.vsAI && me.seat === 'b') return;
     if (me.seat !== state.turn) {
       toast('还没轮到你走棋');
@@ -354,14 +340,19 @@
       attemptMove(selected, sq);
       return;
     }
-    selected = sq;
-    const cached = moveCache && moveCache.turn === state.turn && moveCache.map[sq];
-    if (cached && cached.length) {
-      setTargets(sq, cached);
+    // 本地引擎即时计算走法提示，零网络往返
+    let moves = [];
+    try {
+      moves = mirror.moves({ square: sq, verbose: true });
+    } catch (e) {
+      moves = [];
+    }
+    if (!moves.length) {
+      selected = null;
+      Board.clearSelection();
       return;
     }
-    enquiring = sq;
-    socket.emit('getMoves', sq);
+    setTargets(sq, moves);
   });
 
   function setTargets(square, moves) {
@@ -377,17 +368,6 @@
     Board.setState({ selected: square, targets });
   }
 
-  socket.on('moves', ({ square, moves }) => {
-    if (enquiring !== square) return;
-    enquiring = null;
-    if (!moves.length) {
-      selected = null;
-      Board.clearSelection();
-      return;
-    }
-    setTargets(square, moves);
-  });
-
   function attemptMove(from, to) {
     const t = targets.get(to);
     if (t && t.promotion) {
@@ -400,14 +380,47 @@
 
   function sendMove(from, to, promotion) {
     const t = targets.get(to) || {};
-    // 乐观走子：本地立即动画，服务端确认后再校正
-    Board.applyLocalMove(from, to, t.flags, promotion);
+    const goodFen = prevFen;
+    const goodLastMove = state.lastMove;
+    let mv;
+    try {
+      mv = mirror.move({ from, to, promotion });
+    } catch (e) {
+      toast('非法走法');
+      return;
+    }
+    const localFen = mirror.fen();
+    // 本地立即动画 + 本地状态推进，不等服务器
+    Board.applyLocalMove(from, to, mv.flags, promotion);
+    state.fen = localFen;
+    state.turn = mirror.turn();
+    state.inCheck = mirror.isCheck();
+    state.lastMove = { from, to, san: mv.san, flags: mv.flags };
+    state.history = (state.history || []).concat(mv.san);
+    prevFen = localFen;
     selected = null;
     targets = new Map();
     Board.clearSelection();
+    renderClock(state);
+    renderStatus(state, false);
+    renderHistory(state);
+    renderControls(state);
     socket.emit('move', { from, to, promotion }, (res) => {
       if (res && !res.ok) {
-        Board.renderFen(state.fen, state.turn, state.lastMove, state.inCheck && !state.over);
+        // 服务端校验失败：回滚本地镜像与棋盘
+        try {
+          mirror.undo();
+        } catch (e) { /* ignore */ }
+        state.fen = goodFen;
+        state.turn = mirror.turn();
+        state.inCheck = mirror.isCheck();
+        state.lastMove = goodLastMove;
+        state.history = (state.history || []).slice(0, -1);
+        prevFen = goodFen;
+        Board.renderFen(goodFen, state.turn, goodLastMove, state.inCheck && !state.over);
+        renderClock(state);
+        renderStatus(state, false);
+        renderHistory(state);
         toast(res.error || '非法走法');
       }
     });
@@ -456,6 +469,7 @@
     me.roomId = null;
     state = null;
     prevFen = null;
+    mirror = null;
     clearSession();
     replay = { moves: res.moves, fens: res.fens, headers: res.headers, step: 0, playing: false, timer: null };
     $('overlay').classList.add('hidden');
