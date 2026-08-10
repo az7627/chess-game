@@ -30,16 +30,17 @@ if (process.env.HTTP === '1') {
 const io = new Server(server);
 const rooms = new Rooms(io);
 
+// 强制清缓存（必须在 static 之前注册，否则静态文件被短路永远不生效）
+app.use((req, res, next) => {
+  res.setHeader('Clear-Site-Data', '"cache"');
+  next();
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // 供客户端本地棋引擎使用（chess.js ESM 浏览器版）
 app.get('/js/vendor/chess.js', (req, res) => {
   res.type('application/javascript').sendFile(path.join(__dirname, 'node_modules', 'chess.js', 'dist', 'esm', 'chess.js'));
-});
-
-app.use((req, res, next) => {
-  res.setHeader('Clear-Site-Data', '"cache"');
-  next();
 });
 
 io.on('connection', (socket) => {

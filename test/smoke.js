@@ -42,10 +42,11 @@ function sleep(ms) {
 }
 
 async function main() {
-  // 防回归：客户端点击走子必须设置 selected（曾因删除该行导致完全无法走子）
+  // 防回归：点击走子必须依赖目标格判定与选中状态（曾因状态缺失导致完全无法走子）
   const mainSrc = require('fs').readFileSync(path.join(__dirname, '..', 'public', 'js', 'main.js'), 'utf8');
-  assert.ok(mainSrc.includes('selected = sq;'), 'main.js 必须包含 selected = sq;（走子依赖它）');
-  console.log('[ok] 客户端 selected 赋值防回归断言');
+  assert.ok(mainSrc.includes('Board.selected && Board.targets.has(sq)'), 'main.js 必须包含目标格判定');
+  assert.ok(mainSrc.includes('attemptMove(Board.selected, sq)'), 'main.js 必须通过 Board.selected 触发走子');
+  console.log('[ok] 客户端走子状态防回归断言');
 
   serverProc = spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
