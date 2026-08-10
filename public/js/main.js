@@ -65,6 +65,15 @@ import { Chess } from './vendor/chess.js';
     el.classList.add('hidden');
   }
 
+  // 逐项渲染隔离：任何一项失败不影响其他 UI 更新（避免记谱/状态栏被冻结）
+  function safeRender(fn, tag) {
+    try {
+      fn();
+    } catch (e) {
+      console.error('[chess] 渲染异常' + (tag ? ' (' + tag + ')' : '') + ':', e);
+    }
+  }
+
   function enterRoom(roomId, seat) {
     me.roomId = roomId;
     me.seat = seat;
@@ -164,7 +173,7 @@ import { Chess } from './vendor/chess.js';
     if (st.fen !== prevFen) {
       prevFen = st.fen;
       Board.clearSelection();
-      Board.applyFen(st.fen, st.turn, st.lastMove, st.inCheck && !st.over, true);
+      safeRender(() => Board.applyFen(st.fen, st.turn, st.lastMove, st.inCheck && !st.over, true), 'state-applyFen');
     }
     try {
       mirror = new Chess(st.fen);
@@ -172,11 +181,11 @@ import { Chess } from './vendor/chess.js';
       mirror = null;
     }
 
-    renderClock(st);
-    renderPlayers(st);
-    renderStatus(st, wasOver);
-    renderHistory(st);
-    renderControls(st);
+    safeRender(() => renderClock(st), 'clock');
+    safeRender(() => renderPlayers(st), 'players');
+    safeRender(() => renderStatus(st, wasOver), 'status');
+    safeRender(() => renderHistory(st), 'history');
+    safeRender(() => renderControls(st), 'controls');
   });
 
   // 对方走子轻量事件：本地镜像应用 + 本地计算动画/棋面
@@ -187,6 +196,7 @@ import { Chess } from './vendor/chess.js';
     try {
       local = mirror.move({ from: mv.from, to: mv.to, promotion: mv.promotion || undefined });
     } catch (e) {
+      console.error('[chess] 镜像失步，请求 resync:', e && e.message);
       socket.emit('resync'); // 镜像失步，请求权威状态
       return;
     }
@@ -198,11 +208,11 @@ import { Chess } from './vendor/chess.js';
     state.history = (state.history || []).concat(local.san);
     prevFen = state.fen;
     Board.clearSelection();
-    Board.applyFen(state.fen, state.turn, state.lastMove, state.inCheck, true);
-    renderClock(state);
-    renderStatus(state, wasOver);
-    renderHistory(state);
-    renderControls(state);
+    safeRender(() => Board.applyFen(state.fen, state.turn, state.lastMove, state.inCheck, true), 'move-applyFen');
+    safeRender(() => renderClock(state), 'clock');
+    safeRender(() => renderStatus(state, wasOver), 'status');
+    safeRender(() => renderHistory(state), 'history');
+    safeRender(() => renderControls(state), 'controls');
   });
 
   // 棋钟轻量事件（每秒一次）
@@ -403,14 +413,10 @@ import { Chess } from './vendor/chess.js';
     state.history = (state.history || []).concat(mv.san);
     prevFen = localFen;
     Board.clearSelection();
-    try {
-      renderClock(state);
-      renderStatus(state, false);
-      renderHistory(state);
-      renderControls(state);
-    } catch (e) {
-      console.error('[chess] 本地渲染异常:', e);
-    }
+    safeRender(() => renderClock(state), 'clock');
+    safeRender(() => renderStatus(state, false), 'status');
+    safeRender(() => renderHistory(state), 'history');
+    safeRender(() => renderControls(state), 'controls');
     socket.emit('move', { from, to, promotion }, (res) => {
       if (res && !res.ok) {
         // 服务端校验失败：回滚本地镜像与棋盘
@@ -425,11 +431,9 @@ import { Chess } from './vendor/chess.js';
         state.history = (state.history || []).slice(0, -1);
         prevFen = goodFen;
         Board.renderFen(goodFen, state.turn, goodLastMove, state.inCheck && !state.over);
-        try {
-          renderClock(state);
-          renderStatus(state, false);
-          renderHistory(state);
-        } catch (e) { /* ignore */ }
+        safeRender(() => renderClock(state), 'clock');
+        safeRender(() => renderStatus(state, false), 'status');
+        safeRender(() => renderHistory(state), 'history');
         toast(res.error || '非法走法');
       }
     });

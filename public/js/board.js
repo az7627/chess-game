@@ -10,6 +10,7 @@
   const squares = {};
   let onClick = null;
   let isFlipped = false;
+  let animGen = 0; // 动画代际：fullRender/新动画时递增，过期定时器直接放弃
   const state = {
     fen: null,
     pieces: {},
@@ -120,6 +121,7 @@
 
   // ---------- 全量渲染（进入/重连/翻转/回放跳步/回滚） ----------
   function fullRender(fen, turnColor, lastMove, inCheck) {
+    animGen++;
     state.fen = fen;
     state.pieces = fenToPieces(fen);
     state.lastMove = lastMove || null;
@@ -159,7 +161,7 @@
   }
 
   // ---------- 动画 ----------
-  function slide(el, from, to) {
+  function slide(el, from, to, gen) {
     const size = squares[from].offsetWidth || 0;
     const tx = (colOf(to) - colOf(from)) * size;
     const ty = (rowOf(to) - rowOf(from)) * size;
@@ -167,6 +169,8 @@
     el.style.transition = 'transform ' + SLIDE_MS + 'ms ease';
     el.style.transform = 'translate(' + tx + 'px,' + ty + 'px)';
     setTimeout(() => {
+      if (gen !== animGen) return; // 动画已失效（发生过 fullRender 或新动画）
+      if (!el.isConnected) return; // 元素已被移除
       el.style.transition = 'none';
       if (squares[to]) squares[to].appendChild(el);
       el.style.transform = '';
@@ -177,7 +181,7 @@
     }, SLIDE_MS + 15);
   }
 
-  function fadeOut(el, cb) {
+  function fadeOut(el, gen, cb) {
     if (!el) {
       cb && cb();
       return;
@@ -185,7 +189,7 @@
     el.style.transition = 'opacity 170ms ease';
     el.style.opacity = '0';
     setTimeout(() => {
-      el.remove();
+      if (el.isConnected) el.remove();
       cb && cb();
     }, 180);
   }
@@ -194,26 +198,32 @@
   function syncPieces(newPieces) {
     for (const sq in squares) {
       const expected = newPieces[sq];
-      const el = getPieceEl(sq);
-      if (expected && el) {
+      const els = squares[sq].querySelectorAll('.piece');
+      if (!expected) {
+        for (const e of els) e.remove();
+        continue;
+      }
+      for (let i = 1; i < els.length; i++) els[i].remove(); // 同格只保留一个元素
+      const el = els[0] || null;
+      if (el) {
         if (el.dataset.type !== expected.type || el.dataset.color !== expected.color) {
           el.dataset.type = expected.type;
           el.dataset.color = expected.color;
+          el.className = 'piece ' + expected.color; // 样式类必须同步，否则字形与样式错配
           el.textContent = GLYPHS[expected.color][expected.type];
           el.classList.remove('pop');
           void el.offsetWidth;
           el.classList.add('pop');
         }
-      } else if (expected && !el) {
+      } else {
         squares[sq].appendChild(makePiece(expected));
-      } else if (!expected && el) {
-        el.remove();
       }
     }
   }
 
   // 服务端走子动画（含吃子/易位/升变/将军高亮）
   function animateMove(newPieces, lastMove, turnColor, inCheck) {
+    const gen = ++animGen;
     const from = lastMove.from;
     const to = lastMove.to;
     const fl = lastMove.flags || '';
@@ -224,8 +234,15 @@
     if (fl.includes('q')) castleMoves.push({ from: 'a' + from[1], to: 'd' + from[1] });
 
     if (mover) {
+      // 被吃子在 to 格：先移除（此前被排除导致错乱棋子永久残留）
+      const capturedAtTo = state.pieces[to];
+      if (capturedAtTo) {
+        const el = getPieceEl(to);
+        delete state.pieces[to];
+        fadeOut(el, gen);
+      }
       const el = getPieceEl(from);
-      if (el) slide(el, from, to);
+      if (el) slide(el, from, to, gen);
       delete state.pieces[from];
       state.pieces[to] = mover;
     }
@@ -239,20 +256,21 @@
       ) {
         const el = getPieceEl(sq);
         delete state.pieces[sq];
-        fadeOut(el);
+        fadeOut(el, gen);
       }
     }
 
     for (const c of castleMoves) {
       const el = getPieceEl(c.from);
       if (el) {
-        slide(el, c.from, c.to);
+        slide(el, c.from, c.to, gen);
         delete state.pieces[c.from];
         state.pieces[c.to] = { type: 'r', color };
       }
     }
 
     setTimeout(() => {
+      if (gen !== animGen) return;
       state.pieces = newPieces;
       syncPieces(newPieces);
       state.lastMove = lastMove;
@@ -264,6 +282,7 @@
   // 本地乐观走子：立即动画，等服务端确认后再校正
   function applyLocalMove(from, to, flags, promotion) {
     if (!state.fen || !state.pieces[from]) return false;
+    const gen = ++animGen;
     const mover = state.pieces[from];
     const fl = flags || '';
     const color = mover.color;
@@ -276,11 +295,11 @@
     if (capturedSq) {
       const el = getPieceEl(capturedSq);
       delete state.pieces[capturedSq];
-      fadeOut(el);
+      fadeOut(el, gen);
     }
 
     const moverEl = getPieceEl(from);
-    if (moverEl) slide(moverEl, from, to);
+    if (moverEl) slide(moverEl, from, to, gen);
     delete state.pieces[from];
     state.pieces[to] = mover;
     if (promotion) mover.type = promotion;
@@ -288,7 +307,7 @@
     for (const c of castleMoves) {
       const el = getPieceEl(c.from);
       if (el) {
-        slide(el, c.from, c.to);
+        slide(el, c.from, c.to, gen);
         delete state.pieces[c.from];
         state.pieces[c.to] = { type: 'r', color };
       }
@@ -298,7 +317,10 @@
     state.checkSquare = null;
     highlightLastCheck();
     state.justLocal = { from, to };
-    setTimeout(() => syncPieces(state.pieces), SLIDE_MS + 30);
+    setTimeout(() => {
+      if (gen !== animGen) return;
+      syncPieces(state.pieces);
+    }, SLIDE_MS + 30);
     return true;
   }
 
@@ -315,6 +337,7 @@
     );
     state.justLocal = null;
     if (isLocal) {
+      animGen++; // 本地乐观走子已确认：作废旧动画定时器
       state.pieces = newPieces;
       state.lastMove = lastMove;
       state.checkSquare = inCheck ? findKing(newPieces, turnColor) : null;

@@ -48,6 +48,12 @@ async function main() {
   assert.ok(mainSrc.includes('attemptMove(Board.selected, sq)'), 'main.js 必须通过 Board.selected 触发走子');
   console.log('[ok] 客户端走子状态防回归断言');
 
+  // 防回归：棋盘渲染必须处理 to 格被吃子 + 同步样式类（曾导致对方棋子渲染成我方棋子）
+  const boardSrc = require('fs').readFileSync(path.join(__dirname, '..', 'public', 'js', 'board.js'), 'utf8');
+  assert.ok(boardSrc.includes('capturedAtTo'), 'board.js 必须处理 to 格被吃子');
+  assert.ok(boardSrc.includes("el.className = 'piece ' + expected.color"), 'board.js 必须同步棋子样式类');
+  console.log('[ok] 棋盘捕获渲染防回归断言');
+
   serverProc = spawn(process.execPath, ['server.js'], {
     cwd: path.join(__dirname, '..'),
     env: { ...process.env, PORT: String(PORT) },
