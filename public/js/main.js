@@ -16,6 +16,7 @@ import { Chess } from './vendor/chess.js';
   let orientationBase = 'w';
   let viewFlipped = false;
   let mirror = null; // 本地 chess.js 镜像：走法提示/落子/棋谱全部本地计算
+  let pendingLocal = null; // 本地乐观走子 { from, to, promotion, prevFen }：防止权威 state 回退镜像
 
   // ---------- 棋盘视角 ----------
   function applyOrientation() {
@@ -104,6 +105,7 @@ import { Chess } from './vendor/chess.js';
     prevFen = null;
     pendingPromo = null;
     mirror = null;
+    pendingLocal = null;
     clearSession();
     Board.clearSelection();
     $('game').classList.add('hidden');
@@ -156,7 +158,7 @@ import { Chess } from './vendor/chess.js';
     const wasOver = state && state.over;
     state = st;
 
-    if (me.seat !== st.youAre) {
+    if (st.youAre != null && me.seat !== st.youAre) {
       me.seat = st.youAre;
       const info = $('room-info');
       info.textContent = st.youAre === 'w' ? '（白方）' : st.youAre === 'b' ? '（黑方）' : '（观战）';
@@ -177,6 +179,10 @@ import { Chess } from './vendor/chess.js';
     }
     try {
       mirror = new Chess(st.fen);
+      if (pendingLocal && mirror.fen() === pendingLocal.prevFen) {
+        // 服务端状态落后于本地乐观走子：在权威局面上重放该走子，防止镜像回退
+        mirror.move({ from: pendingLocal.from, to: pendingLocal.to, promotion: pendingLocal.promotion });
+      }
     } catch (e) {
       mirror = null;
     }
@@ -201,10 +207,11 @@ import { Chess } from './vendor/chess.js';
       return;
     }
     state.fen = mirror.fen();
-    state.turn = mirror.turn();
-    state.inCheck = mirror.isCheck();
+    state.turn = mv.turn !== undefined ? mv.turn : mirror.turn();
+    state.inCheck = mv.inCheck !== undefined ? mv.inCheck : mirror.isCheck();
     state.lastMove = { from: mv.from, to: mv.to, san: local.san, flags: mv.flags || '' };
     state.clocks = mv.clocks;
+    state.drawOffer = mv.drawOffer; // 走子后服务端必为 null：同步复位求和 UI
     state.history = (state.history || []).concat(local.san);
     prevFen = state.fen;
     Board.clearSelection();
@@ -220,7 +227,8 @@ import { Chess } from './vendor/chess.js';
     if (replayMode || !state) return;
     state.clocks = clk.clocks;
     state.turn = clk.turn;
-    renderClock(state);
+    safeRender(() => renderClock(state), 'clock');
+    safeRender(() => renderStatus(state, false), 'status'); // 状态栏每秒自愈
   });
 
   function renderClock(st) {
@@ -412,14 +420,16 @@ import { Chess } from './vendor/chess.js';
     state.lastMove = { from, to, san: mv.san, flags: mv.flags };
     state.history = (state.history || []).concat(mv.san);
     prevFen = localFen;
+    pendingLocal = { from, to, promotion, prevFen: goodFen };
     Board.clearSelection();
     safeRender(() => renderClock(state), 'clock');
     safeRender(() => renderStatus(state, false), 'status');
     safeRender(() => renderHistory(state), 'history');
     safeRender(() => renderControls(state), 'controls');
     socket.emit('move', { from, to, promotion }, (res) => {
+      pendingLocal = null;
       if (res && !res.ok) {
-        // 服务端校验失败：回滚本地镜像与棋盘
+        // 服务端校验失败：回滚本地镜像与棋盘，并请求权威状态兜底
         console.log('[chess] 服务端拒绝走子:', res.error);
         try {
           mirror.undo();
@@ -434,6 +444,7 @@ import { Chess } from './vendor/chess.js';
         safeRender(() => renderClock(state), 'clock');
         safeRender(() => renderStatus(state, false), 'status');
         safeRender(() => renderHistory(state), 'history');
+        socket.emit('resync');
         toast(res.error || '非法走法');
       }
     });
@@ -483,6 +494,7 @@ import { Chess } from './vendor/chess.js';
     state = null;
     prevFen = null;
     mirror = null;
+    pendingLocal = null;
     clearSession();
     replay = { moves: res.moves, fens: res.fens, headers: res.headers, step: 0, playing: false, timer: null };
     $('overlay').classList.add('hidden');

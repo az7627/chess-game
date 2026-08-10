@@ -106,6 +106,8 @@ async function main() {
   assert.strictEqual(s1.turn, 'b');
   assert.strictEqual(s1.flags, 'b');
   assert.ok(s1.clocks && typeof s1.clocks.w === 'number', '应携带棋钟');
+  assert.ok(typeof s1.inCheck === 'boolean', '应携带权威 inCheck');
+  assert.strictEqual(s1.drawOffer, null, '应携带 drawOffer 且走子后为 null');
   assert.ok(!('fen' in s1), '轻量事件不应含 fen');
   assert.ok(!('san' in s1), '轻量事件不应含 san');
   console.log('[ok] e4 move 事件转发，payload 约 60B');
@@ -193,8 +195,31 @@ async function main() {
   assert.ok(clk.clocks.w < 60000, '白方时钟应走动');
   console.log('[ok] clock 事件走动', clk.clocks.w, 'ms');
 
-  // ---------- 服务端愚人杀（将死 → 终局广播完整 state，含 PGN） ----------
-  await ackEmit(c5, 'move', { from: 'f2', to: 'f3' });
+  // ---------- 求和舞：求和→拒绝→对方求和→拒绝，之后仍可正常走子 ----------
+  const dance1 = waitState(c5, (s) => s.drawOffer === 'w');
+  c5.emit('offerDraw');
+  await dance1;
+  const dance2 = waitState(c5, (s) => s.drawOffer === null);
+  c6.emit('respondDraw', false);
+  await dance2;
+  const dance3 = waitState(c5, (s) => s.drawOffer === 'b');
+  c6.emit('offerDraw');
+  await dance3;
+  const dance4 = waitState(c5, (s) => s.drawOffer === null);
+  c5.emit('respondDraw', false);
+  const dEnd = await dance4;
+  assert.strictEqual(dEnd.over, false, '拒绝求和不应终局');
+  assert.strictEqual(dEnd.turn, 'w', '求和舞不应改变走子方');
+  console.log('[ok] 求和舞后 drawOffer 复位、turn 不变');
+
+  // 求和舞后立即验证走子仍正常（f3 愚人杀第一步）
+  const afterDance = waitEvent(c6, 'move', (m) => m.from === 'f2' && m.to === 'f3');
+  const aDance = await ackEmit(c5, 'move', { from: 'f2', to: 'f3' });
+  assert.ok(aDance.ok, '求和舞后应可正常走子: ' + JSON.stringify(aDance));
+  await afterDance;
+  console.log('[ok] 求和舞后走子正常');
+
+  // ---------- 服务端愚人杀（将死 → 终局广播完整 state，含 PGN；f3 已在求和舞用例中走出） ----------
   await ackEmit(c6, 'move', { from: 'e7', to: 'e5' });
   await ackEmit(c5, 'move', { from: 'g2', to: 'g4' });
   const stMate = waitState(c5, (s) => s.over && s.reason === 'checkmate');

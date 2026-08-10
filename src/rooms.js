@@ -233,7 +233,9 @@ class Room {
       promotion: lm.promotion || undefined,
       flags: lm.flags,
       turn: g.turn,
+      inCheck: g.inCheck,
       clocks: { w: g.time.w, b: g.time.b },
+      drawOffer: this.drawOffer,
     };
     const ids = [];
     if (this.seats.w.socketId) ids.push(this.seats.w.socketId);
